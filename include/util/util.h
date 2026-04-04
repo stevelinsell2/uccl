@@ -1623,4 +1623,155 @@ static inline bool is_nvlink_peer(int local_gpu, int remote_gpu) {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// GPU index mapping: local CUDA device ordinal ↔ physical (system-wide) ordinal
+// ---------------------------------------------------------------------------
+
+struct GpuIndexMapping {
+  std::vector<int> local_to_physical;              // indexed by local CUDA idx
+  std::unordered_map<int, int> physical_to_local;  // physical → local
+};
+
+// Enumerate ALL GPU PCI bus IDs on the system (not filtered by
+// CUDA_VISIBLE_DEVICES).  Returns sorted BDFs; position = physical ordinal.
+static inline std::vector<std::string> enumerate_all_gpu_bdfs() {
+  std::vector<std::string> all_bdfs;
+
+#ifndef __HIP_PLATFORM_AMD__
+  // NVIDIA: /proc/driver/nvidia/gpus/<bdf>/  lists every GPU the driver sees.
+  fs::path const nvidia_gpus{"/proc/driver/nvidia/gpus"};
+  if (fs::exists(nvidia_gpus)) {
+    for (auto const& entry : fs::directory_iterator(nvidia_gpus)) {
+      std::string name = entry.path().filename().string();
+      all_bdfs.push_back(normalize_pci_bus_id(name));
+    }
+  }
+#endif
+
+  // Fallback: DRM class (works on AMD and when procfs is unavailable)
+  if (all_bdfs.empty()) {
+    fs::path const drm_class{"/sys/class/drm"};
+    static std::regex const card_re(R"(card(\d+))");
+    if (fs::exists(drm_class)) {
+      for (auto const& entry : fs::directory_iterator(drm_class)) {
+        std::string const name = entry.path().filename().string();
+        std::smatch m;
+        if (!std::regex_match(name, m, card_re)) continue;
+        try {
+          fs::path dev_path = fs::canonical(entry.path() / "device");
+          all_bdfs.push_back(
+              normalize_pci_bus_id(dev_path.filename().string()));
+        } catch (...) {
+        }
+      }
+    }
+  }
+
+  std::sort(all_bdfs.begin(), all_bdfs.end());
+  // Remove duplicates (DRM may list the same GPU twice)
+  all_bdfs.erase(std::unique(all_bdfs.begin(), all_bdfs.end()), all_bdfs.end());
+  return all_bdfs;
+}
+
+// Build the mapping between local CUDA indices and physical GPU ordinals.
+// Cached per-process (the mapping never changes during runtime).
+static inline GpuIndexMapping const& build_gpu_index_mapping() {
+  static GpuIndexMapping const mapping = [] {
+    GpuIndexMapping m;
+
+    int num_visible = 0;
+    auto err = gpuGetDeviceCount(&num_visible);
+    if (err != gpuSuccess || num_visible == 0) return m;
+
+    // 1. Get PCI bus IDs for all visible CUDA devices
+    std::vector<std::string> visible_bdfs(num_visible);
+    char bdf_buf[64];
+    for (int i = 0; i < num_visible; ++i) {
+      if (gpuDeviceGetPCIBusId(bdf_buf, sizeof(bdf_buf), i) == gpuSuccess) {
+        visible_bdfs[i] = normalize_pci_bus_id(bdf_buf);
+      }
+    }
+
+    // 2. Enumerate ALL GPUs on the system (sorted by BDF = physical ordinal)
+    std::vector<std::string> all_bdfs = enumerate_all_gpu_bdfs();
+
+    if (!all_bdfs.empty()) {
+      m.local_to_physical.resize(num_visible);
+      for (int i = 0; i < num_visible; ++i) {
+        auto it = std::find(all_bdfs.begin(), all_bdfs.end(), visible_bdfs[i]);
+        if (it != all_bdfs.end()) {
+          int phys = static_cast<int>(std::distance(all_bdfs.begin(), it));
+          m.local_to_physical[i] = phys;
+          m.physical_to_local[phys] = i;
+        } else {
+          // BDF not found in system enumeration – identity fallback
+          m.local_to_physical[i] = i;
+          m.physical_to_local[i] = i;
+        }
+      }
+      return m;
+    }
+
+    // 3. sysfs unavailable – try parsing CUDA_VISIBLE_DEVICES as integers
+    char const* cvd = std::getenv("CUDA_VISIBLE_DEVICES");
+    if (cvd && std::strlen(cvd) > 0) {
+      std::vector<int> cvd_indices;
+      std::istringstream ss(cvd);
+      std::string token;
+      bool all_ints = true;
+      while (std::getline(ss, token, ',')) {
+        auto start = token.find_first_not_of(" \t");
+        auto end = token.find_last_not_of(" \t");
+        if (start == std::string::npos) {
+          all_ints = false;
+          break;
+        }
+        try {
+          cvd_indices.push_back(
+              std::stoi(token.substr(start, end - start + 1)));
+        } catch (...) {
+          all_ints = false;
+          break;
+        }
+      }
+      if (all_ints && static_cast<int>(cvd_indices.size()) >= num_visible) {
+        m.local_to_physical.resize(num_visible);
+        for (int i = 0; i < num_visible; ++i) {
+          m.local_to_physical[i] = cvd_indices[i];
+          m.physical_to_local[cvd_indices[i]] = i;
+        }
+        return m;
+      }
+    }
+
+    // 4. Last resort: identity mapping
+    m.local_to_physical.resize(num_visible);
+    for (int i = 0; i < num_visible; ++i) {
+      m.local_to_physical[i] = i;
+      m.physical_to_local[i] = i;
+    }
+    return m;
+  }();
+
+  return mapping;
+}
+
+// Convenience: resolve a single local CUDA index to physical ordinal.
+static inline int resolve_physical_gpu_idx(int local_idx) {
+  auto const& m = build_gpu_index_mapping();
+  if (local_idx >= 0 &&
+      local_idx < static_cast<int>(m.local_to_physical.size())) {
+    return m.local_to_physical[local_idx];
+  }
+  return local_idx;  // out-of-range fallback
+}
+
+// Convenience: resolve a physical GPU ordinal back to a local CUDA index.
+// Returns -1 if the physical GPU is not visible in this process.
+static inline int resolve_local_gpu_idx(int physical_idx) {
+  auto const& m = build_gpu_index_mapping();
+  auto it = m.physical_to_local.find(physical_idx);
+  return (it != m.physical_to_local.end()) ? it->second : -1;
+}
+
 }  // namespace uccl

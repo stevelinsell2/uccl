@@ -2,6 +2,7 @@
 #include "include/common.h"
 #include "util/gpu_rt.h"
 #include "util/net.h"
+#include "util/util.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <cerrno>
@@ -494,7 +495,9 @@ uccl::ConnID TCPEndpoint::uccl_connect(int dev, int local_gpuidx,
   }
 
   // Handshake: send client hello and receive two NCCL unique IDs.
-  ClientHello ch{.magic = kMagic, .version = kVersion, .gpu_idx = local_idx};
+  ClientHello ch{.magic = kMagic,
+                 .version = kVersion,
+                 .gpu_idx = uccl::resolve_physical_gpu_idx(local_idx)};
   if (!send_all_(fd, &ch, sizeof(ch))) {
     ::close(fd);
     return make_invalid_conn();
@@ -613,7 +616,7 @@ uccl::ConnID TCPEndpoint::uccl_accept(int dev, int listen_fd, int local_gpuidx,
   ServerHello sh{};
   sh.magic = kMagic;
   sh.version = kVersion;
-  sh.gpu_idx = local_idx;
+  sh.gpu_idx = uccl::resolve_physical_gpu_idx(local_idx);
   sh.uid_rank0 = uid_rank0;
   sh.uid_rank1 = uid_rank1;
   if (!send_all_(conn_fd, &sh, sizeof(sh))) {

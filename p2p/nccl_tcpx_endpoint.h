@@ -73,6 +73,7 @@ class Endpoint {
                       uint64_t& transfer_id);
 
   int local_gpu_idx_ = 0;
+  int physical_gpu_idx_ = 0;  // System-wide physical GPU ordinal (for identity)
   int ctrl_listen_fd_ = -1;
   int ctrl_port_ = 0;
   bool initialized_{false};

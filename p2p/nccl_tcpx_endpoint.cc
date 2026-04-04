@@ -204,7 +204,7 @@ bool Endpoint::connect(std::string ip_addr, int remote_gpu_idx, int remote_port,
   }
 
   ClientHello ch{
-      .magic = kMagic, .version = kVersion, .gpu_idx = local_gpu_idx_};
+      .magic = kMagic, .version = kVersion, .gpu_idx = physical_gpu_idx_};
   if (!send_all_(fd, &ch, sizeof(ch))) {
     ::close(fd);
     return false;
@@ -274,7 +274,7 @@ bool Endpoint::accept(std::string& ip_addr, int& remote_gpu_idx,
   ServerHello sh{};
   sh.magic = kMagic;
   sh.version = kVersion;
-  sh.gpu_idx = local_gpu_idx_;
+  sh.gpu_idx = physical_gpu_idx_;
   sh.uid = uid;
   if (!send_all_(fd, &sh, sizeof(sh))) {
     ::close(fd);
@@ -346,12 +346,11 @@ bool Endpoint::reg(void const* data, size_t size, uint64_t& mr_id) {
   if (!initialized_) {
     int idx = uccl::get_dev_idx((void*)data);
     if (idx != -1) {
-      // Pointer is on device idx
       local_gpu_idx_ = idx;
     } else {
-      // Host memory/unknown memory type - fallback to dev 0
       local_gpu_idx_ = 0;
     }
+    physical_gpu_idx_ = uccl::resolve_physical_gpu_idx(local_gpu_idx_);
     initialized_ = true;
   }
   mr_id = next_mr_id_.fetch_add(1);

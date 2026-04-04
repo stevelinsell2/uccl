@@ -476,7 +476,9 @@ class Endpoint {
   RDMAEndPoint get_endpoint() const;
 
  private:
-  int local_gpu_idx_;
+  int local_gpu_idx_;     // CUDA device ordinal (within visible set)
+  int physical_gpu_idx_;  // System-wide physical GPU ordinal (for identity)
+  std::unordered_map<int, int> physical_to_local_map_;
   int numa_node_;
   RDMAEndPoint ep_;
   bool engine_initialized_ = false;
@@ -514,6 +516,9 @@ class Endpoint {
 
   /* Initialize the engine Internal helper function for lazy initialization. */
   void initialize_engine();
+  /* Populate physical_gpu_idx_ and physical_to_local_map_ from local_gpu_idx_.
+   */
+  void init_gpu_index_mapping();
 
   /* Background threads for send/recv/ipc/passive accept. */
   void send_proxy_thread_func();

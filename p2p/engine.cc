@@ -175,13 +175,30 @@ uccl::UCCLLogLevel Endpoint::parse_log_level_from_env() {
 // The main P2P Endpoint class implementation
 // -----------------------------------------------------------------------------
 
-Endpoint::Endpoint(uint32_t const local_gpu_idx)
-    : local_gpu_idx_(local_gpu_idx), passive_accept_(false) {
-  std::cout << "Creating Engine with GPU index: " << local_gpu_idx << std::endl;
-  int n_streams = std::max(1, (int)kNumGpuRtStreams);
-
+Endpoint::Endpoint(uint32_t const gpu_idx) : passive_accept_(false) {
+  // Determine whether gpu_idx is a local CUDA ordinal or a physical ordinal.
+  // If it's within the visible device count, treat as local; otherwise treat
+  // as physical and resolve the local index from the mapping.
   int ngpus = 0;
   GPU_RT_CHECK(gpuGetDeviceCount(&ngpus));
+
+  if (static_cast<int>(gpu_idx) < ngpus) {
+    local_gpu_idx_ = gpu_idx;
+    physical_gpu_idx_ = uccl::resolve_physical_gpu_idx(gpu_idx);
+  } else {
+    physical_gpu_idx_ = gpu_idx;
+    int local = uccl::resolve_local_gpu_idx(gpu_idx);
+    UCCL_CHECK(local >= 0) << "GPU index " << gpu_idx
+                           << " is neither a valid local CUDA ordinal (ngpus="
+                           << ngpus << ") nor a known physical GPU index";
+    local_gpu_idx_ = local;
+  }
+  init_gpu_index_mapping();
+  std::cout << "Creating Engine with GPU index: " << gpu_idx
+            << " (local: " << local_gpu_idx_
+            << ", physical: " << physical_gpu_idx_ << ")" << std::endl;
+  int n_streams = std::max(1, (int)kNumGpuRtStreams);
+
   ipc_streams_.resize(ngpus);
   for (int i = 0; i < ngpus; ++i) {
     GPU_RT_CHECK(gpuSetDevice(i));
@@ -223,11 +240,12 @@ Endpoint::Endpoint(uint32_t const local_gpu_idx)
   ipc_inflight_ring_ = uccl::create_ring(sizeof(IpcInflightOp*), kTaskRingSize);
   ipc_poller_thread_ = std::thread(&Endpoint::ipc_poller_thread_func, this);
 
-  // Initialize ShmChnnel for local connections
+  // Initialize ShmChannel for local connections (use physical indices for
+  // names)
   size_t elem_sz = sizeof(ShmMsg);
   size_t elem_cnt = ShmRingDefaultElemCnt;
   for (int i = 0; i < kMaxNumGPUs; i++) {
-    inbox_rings_[i].shm_name = shm_ring_name(i, local_gpu_idx_);
+    inbox_rings_[i].shm_name = shm_ring_name(i, physical_gpu_idx_);
     inbox_rings_[i].ring = uccl::create_shared_ring(
         inbox_rings_[i].shm_name.c_str(), elem_sz, elem_cnt,
         inbox_rings_[i].shm_fd, inbox_rings_[i].shm_size, &inbox_creators_[i]);
@@ -236,7 +254,10 @@ Endpoint::Endpoint(uint32_t const local_gpu_idx)
   std::cout << "Endpoint initialized successfully" << std::endl;
 }
 
-Endpoint::Endpoint() : local_gpu_idx_(INVALID_GPU), passive_accept_(false) {
+Endpoint::Endpoint()
+    : local_gpu_idx_(INVALID_GPU),
+      physical_gpu_idx_(INVALID_GPU),
+      passive_accept_(false) {
   std::cout << "Creating Engine" << std::endl;
   int n_streams = std::max(1, (int)kNumGpuRtStreams);
 
@@ -373,7 +394,7 @@ std::vector<uint8_t> Endpoint::get_metadata() {
   bool is_ipv6 = ip_str.find(':') != std::string::npos;
   size_t ip_len = is_ipv6 ? 16 : 4;
 
-  // Additional 2 bytes for port and 4 bytes for local_gpu_idx_
+  // Additional 2 bytes for port and 4 bytes for physical_gpu_idx_
   size_t total_len = ip_len + 2 + sizeof(int);
   std::vector<uint8_t> metadata(total_len);
 
@@ -394,8 +415,8 @@ std::vector<uint8_t> Endpoint::get_metadata() {
   uint16_t net_port = htons(port);
   std::memcpy(metadata.data() + ip_len, &net_port, 2);
 
-  // Copy local_gpu_idx_ in host byte order
-  std::memcpy(metadata.data() + ip_len + 2, &local_gpu_idx_, sizeof(int));
+  // Copy physical_gpu_idx_ in host byte order (identity for cross-process use)
+  std::memcpy(metadata.data() + ip_len + 2, &physical_gpu_idx_, sizeof(int));
 
   return metadata;
 }
@@ -408,7 +429,7 @@ std::vector<uint8_t> Endpoint::get_unified_metadata() {
   bool is_ipv6 = ip_str.find(':') != std::string::npos;
   size_t ip_len = is_ipv6 ? 16 : 4;
 
-  // Additional 2 bytes for port and 4 bytes for local_gpu_idx_
+  // Additional 2 bytes for port and 4 bytes for physical_gpu_idx_
   size_t total_len = ip_len + 2 + sizeof(int);
   std::vector<uint8_t> metadata(total_len);
 
@@ -429,7 +450,7 @@ std::vector<uint8_t> Endpoint::get_unified_metadata() {
   uint16_t net_port = htons(port);
   std::memcpy(metadata.data() + ip_len, &net_port, 2);
 
-  // Copy local_gpu_idx_ in host byte order
+  // Copy GPU idx in host byte order (idx=0 for unified metadata)
   std::memcpy(metadata.data() + ip_len + 2, &idx, sizeof(int));
 
   return metadata;
@@ -525,12 +546,11 @@ bool Endpoint::reg(void const* data, size_t size, uint64_t& mr_id,
   if (!engine_initialized_) {
     int idx = uccl::get_dev_idx((void*)data);
     if (idx != -1) {
-      // Pointer is on device idx
       local_gpu_idx_ = idx;
     } else {
-      // Host memory/unknown memory type - fallback to dev 0
       local_gpu_idx_ = 0;
     }
+    init_gpu_index_mapping();
     initialize_engine();
     engine_initialized_ = true;
   }
@@ -567,12 +587,11 @@ bool Endpoint::regv(std::vector<void const*> const& data_v,
   if (!engine_initialized_) {
     int idx = uccl::get_dev_idx((void*)data_v[0]);
     if (idx != -1) {
-      // Pointer is on device idx
       local_gpu_idx_ = idx;
     } else {
-      // Host memory/unknown memory type - fallback to dev 0
       local_gpu_idx_ = 0;
     }
+    init_gpu_index_mapping();
     initialize_engine();
     engine_initialized_ = true;
   }
@@ -1266,19 +1285,20 @@ bool Endpoint::connect_local(int remote_gpu_idx, uint64_t& conn_id,
   constexpr int kMaxRetry = 20;
   constexpr int kRetrySleepMs = 10;
 
+  // remote_gpu_idx is a physical GPU index (from remote's metadata)
   std::cout << "Connecting to GPU " << remote_gpu_idx << std::endl;
 
   Conn* conn = new Conn;
   conn->remote_gpu_idx_ = remote_gpu_idx;
 
-  if (same_process || conn->remote_gpu_idx_ == local_gpu_idx_) {
+  if (same_process || conn->remote_gpu_idx_ == physical_gpu_idx_) {
     // Same process or same GPU: use inbox_rings_ directly, no shm attach.
     conn->remote_inbox_ = inbox_rings_[remote_gpu_idx];
     conn->shm_attached_ = false;
   } else {
     // cross GPU, cross process: attach remote inbox via shared memory
     conn->remote_inbox_.shm_name =
-        shm_ring_name(local_gpu_idx_, remote_gpu_idx);
+        shm_ring_name(physical_gpu_idx_, remote_gpu_idx);
     conn->remote_inbox_.shm_size = inbox_rings_[remote_gpu_idx].shm_size;
 
     jring_t* ring = nullptr;
@@ -1312,7 +1332,7 @@ bool Endpoint::connect_local(int remote_gpu_idx, uint64_t& conn_id,
   if (!same_process) {
     // Cross-process: send CONNECT handshake via shm ring.
     ShmMsg msg;
-    msg.src_gpu = local_gpu_idx_;
+    msg.src_gpu = physical_gpu_idx_;
     msg.type = ShmMsgType::CONNECT;
     msg.completion = 0;
     shm_ring_send(conn->remote_inbox_.ring, msg);
@@ -1332,11 +1352,11 @@ bool Endpoint::connect_local(int remote_gpu_idx, uint64_t& conn_id,
 bool Endpoint::accept_local(int& remote_gpu_idx, uint64_t& conn_id) {
   std::cout << "Waiting for local CONNECT..." << std::endl;
 
-  // recv CONNECT
+  // recv CONNECT (peer indices are physical)
   ShmMsg msg;
   while (true) {
     for (int peer = 0; peer < kMaxNumGPUs; peer++) {
-      if (peer == local_gpu_idx_) continue;
+      if (peer == physical_gpu_idx_) continue;
 
       if (!jring_empty(inbox_rings_[peer].ring)) {
         shm_ring_recv(inbox_rings_[peer].ring, msg);
@@ -1349,21 +1369,21 @@ bool Endpoint::accept_local(int& remote_gpu_idx, uint64_t& conn_id) {
 got:
   UCCL_CHECK(msg.type == ShmMsgType::CONNECT);
 
-  remote_gpu_idx = msg.src_gpu;
+  remote_gpu_idx = msg.src_gpu;  // physical index from remote
   conn_id = next_conn_id_.fetch_add(1);
 
   Conn* conn = new Conn;
   conn->conn_id_ = conn_id;
   conn->remote_gpu_idx_ = remote_gpu_idx;
 
-  if (conn->remote_gpu_idx_ == local_gpu_idx_) {
+  if (conn->remote_gpu_idx_ == physical_gpu_idx_) {
     // same GPU: no attach, bind inbox_rings_[remote_gpu_idx] directly
     conn->remote_inbox_ = inbox_rings_[conn->remote_gpu_idx_];
     conn->shm_attached_ = false;
   } else {
     // cross GPU: attach client inbox
     conn->remote_inbox_.shm_name =
-        shm_ring_name(local_gpu_idx_, conn->remote_gpu_idx_);
+        shm_ring_name(physical_gpu_idx_, conn->remote_gpu_idx_);
     conn->remote_inbox_.shm_size = inbox_rings_[conn->remote_gpu_idx_].shm_size;
     conn->remote_inbox_.ring = uccl::attach_shared_ring(
         conn->remote_inbox_.shm_name.c_str(), conn->remote_inbox_.shm_fd,
@@ -1407,8 +1427,12 @@ bool Endpoint::send_ipc(uint64_t conn_id, void* data, size_t size) {
 
   if (!info.is_host) {
     // GPU receiver: open remote handle and copy into it
+    int remote_local = uccl::resolve_local_gpu_idx(conn->remote_gpu_idx_);
+    UCCL_CHECK(remote_local >= 0)
+        << "send_ipc: remote GPU " << conn->remote_gpu_idx_
+        << " not visible locally";
     void* base = nullptr;
-    GPU_RT_CHECK(gpuSetDevice(conn->remote_gpu_idx_));
+    GPU_RT_CHECK(gpuSetDevice(remote_local));
     GPU_RT_CHECK(
         gpuIpcOpenMemHandle(&base, info.handle, gpuIpcMemLazyEnablePeerAccess));
     void* dst_ptr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(base) +
@@ -1417,7 +1441,7 @@ bool Endpoint::send_ipc(uint64_t conn_id, void* data, size_t size) {
     auto copy_kind =
         sender_is_host ? gpuMemcpyHostToDevice : gpuMemcpyDeviceToDevice;
 
-    std::vector<gpuStream_t>& dst_streams = ipc_streams_[conn->remote_gpu_idx_];
+    std::vector<gpuStream_t>& dst_streams = ipc_streams_[remote_local];
     int num_streams = std::min(
         dst_streams.size(),
         size < kIpcSizePerEngine ? 1 : (size_t)size / kIpcSizePerEngine);
@@ -1440,7 +1464,7 @@ bool Endpoint::send_ipc(uint64_t conn_id, void* data, size_t size) {
 
     // Notify receiver completion
     ShmMsg ack;
-    ack.src_gpu = local_gpu_idx_;
+    ack.src_gpu = physical_gpu_idx_;
     ack.type = ShmMsgType::COMPLETION;
     ack.completion = 1;
     shm_ring_send(conn->remote_inbox_.ring, ack);
@@ -1466,7 +1490,7 @@ bool Endpoint::send_ipc(uint64_t conn_id, void* data, size_t size) {
     // Send our handle to the receiver
     ShmMsg handle_msg;
     handle_msg.type = ShmMsgType::IPC_HANDLE;
-    handle_msg.src_gpu = local_gpu_idx_;
+    handle_msg.src_gpu = physical_gpu_idx_;
     handle_msg.info = sender_info;
     shm_ring_send(conn->remote_inbox_.ring, handle_msg);
 
@@ -1513,7 +1537,7 @@ bool Endpoint::recv_ipc(uint64_t conn_id, void* data, size_t size) {
 
     ShmMsg msg;
     msg.type = ShmMsgType::IPC_HANDLE;
-    msg.src_gpu = local_gpu_idx_;
+    msg.src_gpu = physical_gpu_idx_;
     msg.info = info;
     shm_ring_send(conn->remote_inbox_.ring, msg);
 
@@ -1537,7 +1561,7 @@ bool Endpoint::recv_ipc(uint64_t conn_id, void* data, size_t size) {
 
     ShmMsg msg;
     msg.type = ShmMsgType::IPC_HANDLE;
-    msg.src_gpu = local_gpu_idx_;
+    msg.src_gpu = physical_gpu_idx_;
     msg.info = info;
     shm_ring_send(conn->remote_inbox_.ring, msg);
 
@@ -1555,15 +1579,19 @@ bool Endpoint::recv_ipc(uint64_t conn_id, void* data, size_t size) {
         uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
     // Open sender's GPU buffer
+    int remote_local = uccl::resolve_local_gpu_idx(conn->remote_gpu_idx_);
+    UCCL_CHECK(remote_local >= 0)
+        << "recv_ipc: remote GPU " << conn->remote_gpu_idx_
+        << " not visible locally";
     void* base = nullptr;
-    GPU_RT_CHECK(gpuSetDevice(conn->remote_gpu_idx_));
+    GPU_RT_CHECK(gpuSetDevice(remote_local));
     GPU_RT_CHECK(gpuIpcOpenMemHandle(&base, sender_info.handle,
                                      gpuIpcMemLazyEnablePeerAccess));
     void* src_ptr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(base) +
                                             sender_info.offset);
 
     // Copy from sender's GPU to our CPU buffer using multiple streams
-    std::vector<gpuStream_t>& streams = ipc_streams_[conn->remote_gpu_idx_];
+    std::vector<gpuStream_t>& streams = ipc_streams_[remote_local];
     int num_streams = std::min(
         streams.size(),
         size < kIpcSizePerEngine ? 1 : (size_t)size / kIpcSizePerEngine);
@@ -1586,7 +1614,7 @@ bool Endpoint::recv_ipc(uint64_t conn_id, void* data, size_t size) {
 
     // Send completion to sender
     ShmMsg ack;
-    ack.src_gpu = local_gpu_idx_;
+    ack.src_gpu = physical_gpu_idx_;
     ack.type = ShmMsgType::COMPLETION;
     ack.completion = 1;
     shm_ring_send(conn->remote_inbox_.ring, ack);
@@ -1664,8 +1692,12 @@ bool Endpoint::write_ipc(uint64_t conn_id, void const* data, size_t size,
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
   // Open the remote IPC memory handle
+  int remote_local = uccl::resolve_local_gpu_idx(conn->remote_gpu_idx_);
+  UCCL_CHECK(remote_local >= 0)
+      << "write_ipc: remote GPU " << conn->remote_gpu_idx_
+      << " not visible locally";
   void* raw_dst_ptr = nullptr;
-  GPU_RT_CHECK(gpuSetDevice(conn->remote_gpu_idx_));
+  GPU_RT_CHECK(gpuSetDevice(remote_local));
   GPU_RT_CHECK(gpuIpcOpenMemHandle(&raw_dst_ptr, info.handle,
                                    gpuIpcMemLazyEnablePeerAccess));
 
@@ -1674,7 +1706,7 @@ bool Endpoint::write_ipc(uint64_t conn_id, void const* data, size_t size,
       reinterpret_cast<uintptr_t>(raw_dst_ptr) + info.offset);
 
   // Perform the memory copy using multiple streams for better performance
-  std::vector<gpuStream_t>& dst_streams = ipc_streams_[conn->remote_gpu_idx_];
+  std::vector<gpuStream_t>& dst_streams = ipc_streams_[remote_local];
   int num_streams =
       std::min(dst_streams.size(),
                size < kIpcSizePerEngine ? 1 : (size_t)size / kIpcSizePerEngine);
@@ -1723,8 +1755,12 @@ bool Endpoint::read_ipc(uint64_t conn_id, void* data, size_t size,
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
   // Open the remote IPC memory handle
+  int remote_local = uccl::resolve_local_gpu_idx(conn->remote_gpu_idx_);
+  UCCL_CHECK(remote_local >= 0)
+      << "read_ipc: remote GPU " << conn->remote_gpu_idx_
+      << " not visible locally";
   void* raw_src_ptr = nullptr;
-  GPU_RT_CHECK(gpuSetDevice(conn->remote_gpu_idx_));
+  GPU_RT_CHECK(gpuSetDevice(remote_local));
   GPU_RT_CHECK(gpuIpcOpenMemHandle(&raw_src_ptr, info.handle,
                                    gpuIpcMemLazyEnablePeerAccess));
 
@@ -1733,7 +1769,7 @@ bool Endpoint::read_ipc(uint64_t conn_id, void* data, size_t size,
       reinterpret_cast<uintptr_t>(raw_src_ptr) + info.offset);
 
   // Perform the memory copy using multiple streams for better performance
-  std::vector<gpuStream_t>& src_streams = ipc_streams_[conn->remote_gpu_idx_];
+  std::vector<gpuStream_t>& src_streams = ipc_streams_[remote_local];
   int num_streams =
       std::min(src_streams.size(),
                size < kIpcSizePerEngine ? 1 : (size_t)size / kIpcSizePerEngine);
@@ -1781,8 +1817,12 @@ bool Endpoint::writev_ipc(uint64_t conn_id, std::vector<void const*> data_v,
   auto dev_reset =
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
-  GPU_RT_CHECK(gpuSetDevice(conn->remote_gpu_idx_));
-  std::vector<gpuStream_t>& streams = ipc_streams_[conn->remote_gpu_idx_];
+  int remote_local = uccl::resolve_local_gpu_idx(conn->remote_gpu_idx_);
+  UCCL_CHECK(remote_local >= 0)
+      << "writev_ipc: remote GPU " << conn->remote_gpu_idx_
+      << " not visible locally";
+  GPU_RT_CHECK(gpuSetDevice(remote_local));
+  std::vector<gpuStream_t>& streams = ipc_streams_[remote_local];
 
   // Open all handles and issue all memcpys before syncing any stream.
   std::vector<void*> raw_ptrs(num_iovs, nullptr);
@@ -1843,8 +1883,12 @@ bool Endpoint::readv_ipc(uint64_t conn_id, std::vector<void*> data_v,
   auto dev_reset =
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
-  GPU_RT_CHECK(gpuSetDevice(conn->remote_gpu_idx_));
-  std::vector<gpuStream_t>& streams = ipc_streams_[conn->remote_gpu_idx_];
+  int remote_local = uccl::resolve_local_gpu_idx(conn->remote_gpu_idx_);
+  UCCL_CHECK(remote_local >= 0)
+      << "readv_ipc: remote GPU " << conn->remote_gpu_idx_
+      << " not visible locally";
+  GPU_RT_CHECK(gpuSetDevice(remote_local));
+  std::vector<gpuStream_t>& streams = ipc_streams_[remote_local];
 
   // Open all handles and issue all memcpys before syncing any stream.
   std::vector<void*> raw_ptrs(num_iovs, nullptr);
@@ -1905,7 +1949,10 @@ bool Endpoint::write_ipc_async(uint64_t conn_id, void const* data, size_t size,
   auto dev_reset =
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
-  int target_gpu = (info.gpu_idx >= 0) ? info.gpu_idx : conn->remote_gpu_idx_;
+  int target_phys = (info.gpu_idx >= 0) ? info.gpu_idx : conn->remote_gpu_idx_;
+  int target_gpu = uccl::resolve_local_gpu_idx(target_phys);
+  UCCL_CHECK(target_gpu >= 0) << "write_ipc_async: remote GPU " << target_phys
+                              << " not visible locally";
   GPU_RT_CHECK(gpuSetDevice(target_gpu));
 
   void* raw_dst_ptr = nullptr;
@@ -1969,7 +2016,10 @@ bool Endpoint::read_ipc_async(uint64_t conn_id, void* data, size_t size,
   auto dev_reset =
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
-  int target_gpu = (info.gpu_idx >= 0) ? info.gpu_idx : conn->remote_gpu_idx_;
+  int target_phys = (info.gpu_idx >= 0) ? info.gpu_idx : conn->remote_gpu_idx_;
+  int target_gpu = uccl::resolve_local_gpu_idx(target_phys);
+  UCCL_CHECK(target_gpu >= 0)
+      << "read_ipc_async: remote GPU " << target_phys << " not visible locally";
   GPU_RT_CHECK(gpuSetDevice(target_gpu));
 
   void* raw_src_ptr = nullptr;
@@ -2038,9 +2088,12 @@ bool Endpoint::writev_ipc_async(uint64_t conn_id,
   auto dev_reset =
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
-  int target_gpu = (num_iovs > 0 && info_v[0].gpu_idx >= 0)
-                       ? info_v[0].gpu_idx
-                       : conn->remote_gpu_idx_;
+  int target_phys = (num_iovs > 0 && info_v[0].gpu_idx >= 0)
+                        ? info_v[0].gpu_idx
+                        : conn->remote_gpu_idx_;
+  int target_gpu = uccl::resolve_local_gpu_idx(target_phys);
+  UCCL_CHECK(target_gpu >= 0) << "writev_ipc_async: remote GPU " << target_phys
+                              << " not visible locally";
   GPU_RT_CHECK(gpuSetDevice(target_gpu));
   std::vector<gpuStream_t>& streams = ipc_streams_[target_gpu];
 
@@ -2118,9 +2171,12 @@ bool Endpoint::readv_ipc_async(uint64_t conn_id, std::vector<void*> data_v,
   auto dev_reset =
       uccl::finally([&]() { GPU_RT_CHECK(gpuSetDevice(orig_device)); });
 
-  int target_gpu = (num_iovs > 0 && info_v[0].gpu_idx >= 0)
-                       ? info_v[0].gpu_idx
-                       : conn->remote_gpu_idx_;
+  int target_phys = (num_iovs > 0 && info_v[0].gpu_idx >= 0)
+                        ? info_v[0].gpu_idx
+                        : conn->remote_gpu_idx_;
+  int target_gpu = uccl::resolve_local_gpu_idx(target_phys);
+  UCCL_CHECK(target_gpu >= 0) << "readv_ipc_async: remote GPU " << target_phys
+                              << " not visible locally";
   GPU_RT_CHECK(gpuSetDevice(target_gpu));
   std::vector<gpuStream_t>& streams = ipc_streams_[target_gpu];
 
@@ -2261,8 +2317,12 @@ bool Endpoint::add_remote_endpoint(std::vector<uint8_t> const& metadata,
   auto [remote_ip, remote_port, remote_gpu_idx] = parse_metadata(metadata);
   std::string local_ip = uccl::get_oob_ip();
   bool is_local = (remote_ip == local_ip);
+  // IPC requires the remote GPU to be visible in this process.  When
+  // CUDA_VISIBLE_DEVICES restricts visibility (e.g. Ray actors), fall back
+  // to the RDMA/network path even for same-node peers.
+  bool remote_gpu_visible = (uccl::resolve_local_gpu_idx(remote_gpu_idx) >= 0);
   bool success;
-  if (is_local) {
+  if (is_local && remote_gpu_visible) {
     success = connect_local(remote_gpu_idx, conn_id);
   } else {
     success = connect(remote_ip, remote_gpu_idx, remote_port, conn_id);
@@ -2437,15 +2497,22 @@ void Endpoint::initialize_engine() {
   ipc_inflight_ring_ = uccl::create_ring(sizeof(IpcInflightOp*), kTaskRingSize);
   ipc_poller_thread_ = std::thread(&Endpoint::ipc_poller_thread_func, this);
 
-  // Initialize ShmChnnel for local connections
+  // Initialize ShmChannel for local connections (use physical indices for
+  // names)
   size_t elem_sz = sizeof(ShmMsg);
   size_t elem_cnt = ShmRingDefaultElemCnt;
   for (int i = 0; i < kMaxNumGPUs; i++) {
-    inbox_rings_[i].shm_name = shm_ring_name(i, local_gpu_idx_);
+    inbox_rings_[i].shm_name = shm_ring_name(i, physical_gpu_idx_);
     inbox_rings_[i].ring = uccl::create_shared_ring(
         inbox_rings_[i].shm_name.c_str(), elem_sz, elem_cnt,
         inbox_rings_[i].shm_fd, inbox_rings_[i].shm_size, &inbox_creators_[i]);
   }
+}
+
+void Endpoint::init_gpu_index_mapping() {
+  auto const& mapping = uccl::build_gpu_index_mapping();
+  physical_gpu_idx_ = uccl::resolve_physical_gpu_idx(local_gpu_idx_);
+  physical_to_local_map_ = mapping.physical_to_local;
 }
 
 void Endpoint::send_proxy_thread_func() {
@@ -2586,7 +2653,7 @@ void Endpoint::passive_accept_local_thread_func() {
   while (!passive_accept_stop_.load(std::memory_order_acquire)) {
     bool found = false;
     for (int peer = 0; peer < kMaxNumGPUs; ++peer) {
-      if (peer == local_gpu_idx_) continue;
+      if (peer == physical_gpu_idx_) continue;
       if (inbox_rings_[peer].ring == nullptr) continue;
       if (jring_empty(inbox_rings_[peer].ring)) continue;
 
