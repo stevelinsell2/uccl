@@ -1229,6 +1229,13 @@ class Buffer {
     auto buffer = layout.buffers[low_latency_buffer_idx];
     auto next_buffer = layout.buffers[low_latency_buffer_idx ^= 1];
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    bool user_return_recv_hook = return_recv_hook;
+    bool user_async = async;
+    return_recv_hook = true;
+    async = false;
+#endif
+
     auto compute_stream = reinterpret_cast<cudaStream_t>(compute_stream_ptr);
     auto launch_stream = return_recv_hook ? compute_stream : comm_stream;
     EP_HOST_ASSERT(not(async and return_recv_hook));
@@ -1285,6 +1292,17 @@ class Buffer {
     std::optional<std::function<void()>> recv_hook = std::nullopt;
     if (return_recv_hook)
       recv_hook = [=]() { launcher(LOW_LATENCY_RECV_PHASE); };
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    if (!user_return_recv_hook && recv_hook.has_value()) {
+      recv_hook.value()();
+      recv_hook = std::nullopt;
+    }
+    if (user_async) {
+      event = EventHandle(launch_stream);
+    }
+#endif
+
     return {event, recv_hook};
   }
 

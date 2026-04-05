@@ -62,8 +62,7 @@ __global__ __launch_bounds__(1024, 1) void dispatch(
     int num_d2h_channel_addrs, int max_nvl_peers, int low_latency_buffer_idx,
     void** ipc_rdma_base_ptrs = nullptr, void* rdma_buffer_ptr = nullptr,
     void* atomic_buffer_ptr = nullptr,
-    int64_t* rdma_recv_count_internode = nullptr,
-    int* grid_sync_barrier_ptr = nullptr) {
+    int64_t* rdma_recv_count_internode = nullptr) {
   auto const sm_id = static_cast<int>(blockIdx.x);
   auto const thread_id = static_cast<int>(threadIdx.x);
   auto const warp_id = thread_id / WARP_SIZE, lane_id = get_lane_id();
@@ -336,9 +335,7 @@ __global__ __launch_bounds__(1024, 1) void dispatch(
 
 #ifdef PER_EXPERT_BATCHING
   // Grid-wide sync before batch-send.
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-  amd::grid_sync(grid_sync_barrier_ptr, num_sms);
-#else
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
   cg::this_grid().sync();
 #endif
 
@@ -459,10 +456,8 @@ LOW_LATENCY_DISPATCH_RECV:
 
   // For send-and-recv kernels, we need a grid sync for making
   // `packed_recv_count` visible
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
   if (phases & LOW_LATENCY_SEND_PHASE)
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    amd::grid_sync(grid_sync_barrier_ptr, num_sms);
-#else
     cg::this_grid().sync();
 #endif
 
@@ -580,10 +575,6 @@ LOW_LATENCY_DISPATCH_RECV:
     }
     sync_barrier<true>(warp_group_id + 2, num_warps_per_group * WARP_SIZE);
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-    // reset grid sync barrier for next use
-    if (sm_id == 0 and thread_id == 0) *grid_sync_barrier_ptr = 0;
-#endif
     num_recv_tokens = shared_num_recv_tokens[warp_group_id];
     recv_token_begin_idx = shared_recv_token_begin_idx[warp_group_id];
 
@@ -674,13 +665,11 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
 #ifdef PER_EXPERT_BATCHING
   auto atomic_send_counter_per_expert =
       atomic_finish_counter_per_expert + num_experts;
-  auto grid_sync_barrier_ptr = atomic_send_counter_per_expert + num_experts;
-  EP_HOST_ASSERT((num_experts * 3 + 1) * sizeof(int) <= NUM_WORKSPACE_BYTES);
+  EP_HOST_ASSERT((num_experts * 3) * sizeof(int) <= NUM_WORKSPACE_BYTES);
 #else
   auto atomic_send_counter_per_expert =
       atomic_finish_counter_per_expert + num_experts;  // Unused in legacy path.
-  auto grid_sync_barrier_ptr = atomic_finish_counter_per_expert + num_experts;
-  EP_HOST_ASSERT((num_experts * 2 + 1) * sizeof(int) <= NUM_WORKSPACE_BYTES);
+  EP_HOST_ASSERT((num_experts * 2) * sizeof(int) <= NUM_WORKSPACE_BYTES);
 #endif
 
   // FP8 checks
@@ -714,7 +703,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
         num_warps_per_group, round_scale, phases, d2h_channel_addrs,       \
         num_d2h_channel_addrs, max_nvl_peers, low_latency_buffer_idx,      \
         ipc_rdma_base_ptrs, rdma_buffer_ptr, atomic_buffer_ptr,            \
-        rdma_recv_count_internode, grid_sync_barrier_ptr);                 \
+        rdma_recv_count_internode);                                        \
   }                                                                        \
   break
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -747,8 +736,7 @@ __global__ __launch_bounds__(1024, 1) void combine(
     int num_d2h_channel_addrs, int max_nvl_peers, int low_latency_buffer_idx,
     void** ipc_rdma_base_ptrs = nullptr, void* rdma_buffer_ptr = nullptr,
     void* atomic_buffer_ptr = nullptr,
-    int64_t* rdma_recv_flag_internode = nullptr,
-    int* grid_sync_barrier_ptr = nullptr) {
+    int64_t* rdma_recv_flag_internode = nullptr) {
   auto const sm_id = static_cast<int>(blockIdx.x);
   auto const num_sms = static_cast<int>(gridDim.x);
   auto const thread_id = static_cast<int>(threadIdx.x);
@@ -1144,9 +1132,7 @@ LOW_LATENCY_COMBINE_RECV:
       }
     }
   }
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-  amd::grid_sync(grid_sync_barrier_ptr, num_sms);
-#else
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
   cg::this_grid().sync();
 #endif
 
@@ -1203,11 +1189,6 @@ LOW_LATENCY_COMBINE_RECV:
     // if (blockIdx.x == 0 && threadIdx.x == 0)
     //   printf("[combine] RECV finished\n");
   }
-
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-  // reset grid sync barrier for next use
-  if (sm_id == 0 and thread_id == 0) *grid_sync_barrier_ptr = 0;
-#endif
 }
 
 void combine(void* combined_x, void* rdma_recv_x, int* rdma_recv_flag,
@@ -1234,7 +1215,6 @@ void combine(void* combined_x, void* rdma_recv_x, int* rdma_recv_flag,
 
   // Check workspace
   auto atomic_clean_flag = static_cast<int*>(workspace);
-  auto grid_sync_barrier_ptr = atomic_clean_flag + 1;
   EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
   EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
 
@@ -1292,7 +1272,7 @@ void combine(void* combined_x, void* rdma_recv_x, int* rdma_recv_flag,
         num_ranks, num_warp_groups, num_warps_per_group_launch, phases,      \
         zero_copy, d2h_channel_addrs, num_d2h_channel_addrs, max_nvl_peers,  \
         low_latency_buffer_idx, ipc_rdma_base_ptrs, rdma_buffer_ptr,         \
-        atomic_buffer_ptr, rdma_recv_flag_internode, grid_sync_barrier_ptr); \
+        atomic_buffer_ptr, rdma_recv_flag_internode);                        \
   }                                                                          \
   break
 
